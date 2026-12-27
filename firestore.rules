@@ -1,0 +1,169 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Aides ----------
+    function connecte() {
+      return request.auth != null;
+    }
+    // L'adresse e-mail a été confirmée avec le lien reçu.
+    function confirme() {
+      return connecte() && request.auth.token.email_verified == true;
+    }
+    function moi(uid) {
+      return connecte() && request.auth.uid == uid;
+    }
+    function cheminPlace(placeId) {
+      return /databases/$(database)/documents/places/$(placeId);
+    }
+    function monChemin() {
+      return /databases/$(database)/documents/stationnements/$(request.auth.uid);
+    }
+    function cheminUser() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+    function estAdmin() {
+      return confirme() && exists(cheminUser()) && get(cheminUser()).data.role == 'admin';
+    }
+
+    // ---------- Profils : privés ----------
+    // Le rôle admin se donne seulement à la main, dans la console Firebase.
+    match /users/{uid} {
+      allow get: if moi(uid);
+      // Pas de profil tant que l'adresse e-mail n'est pas confirmée.
+      allow create: if moi(uid) && confirme()
+        && request.resource.data.keys().hasOnly(['nom', 'role', 'creeLe'])
+        && nomValide()
+        && request.resource.data.role == 'conducteur'
+        && request.resource.data.creeLe == request.time;
+      allow update: if moi(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nom'])
+        && nomValide();
+
+      function nomValide() {
+        return request.resource.data.nom is string
+          && request.resource.data.nom.size() >= 2
+          && request.resource.data.nom.size() <= 40;
+      }
+
+      // Historique privé : écrit une seule fois, à la fin d'un vrai stationnement.
+      match /historique/{sessionId} {
+        allow read: if moi(uid);
+        allow create: if moi(uid)
+          && request.resource.data.keys().hasOnly(['numero', 'debut', 'fin'])
+          && exists(monChemin())
+          && !existsAfter(monChemin())
+          && get(monChemin()).data.sessionId == sessionId
+          && request.resource.data.numero == get(monChemin()).data.placeId
+          && request.resource.data.debut == get(monChemin()).data.debut
+          && request.resource.data.fin == request.time;
+      }
+    }
+
+    // ---------- Stationnements : privés ----------
+    // Un seul document par utilisateur, donc une seule place à la fois.
+    match /stationnements/{uid} {
+      allow get: if moi(uid);
+      allow create: if moi(uid) && confirme() && nouveauStationnement();
+      allow update: if moi(uid) && confirme() && ancienTermine() && nouveauStationnement();
+      allow delete: if moi(uid) && ancienTermine();
+
+      function nouveauStationnement() {
+        let donnees = request.resource.data;
+        return donnees.keys().hasOnly(['placeId', 'sessionId', 'debut'])
+          && donnees.debut == request.time
+          && donnees.sessionId is string
+          && get(cheminPlace(donnees.placeId)).data.etat == 'libre'
+          && getAfter(cheminPlace(donnees.placeId)).data.etat == 'occupee'
+          && getAfter(cheminPlace(donnees.placeId)).data.sessionId == donnees.sessionId;
+      }
+      // Après l'opération, la place ne doit plus être liée à l'ancien stationnement.
+      function ancienTermine() {
+        return getAfter(cheminPlace(resource.data.placeId)).data.sessionId != resource.data.sessionId;
+      }
+    }
+
+    // ---------- Places : visibles avec un e-mail confirmé, sans aucun nom ----------
+    match /places/{placeId} {
+      allow read: if confirme();
+      allow create: if estAdmin() && placeValide()
+        && request.resource.data.etat == 'libre'
+        && request.resource.data.sessionId == null;
+      allow update: if confirme() && placeValide()
+        && (seGarer() || libererMaPlace() || prolonger() || confirmer() || corrigerAdmin());
+      // Une place n'est jamais supprimée : on la désactive.
+
+      function placeValide() {
+        let p = request.resource.data;
+        return p.keys().hasOnly(['numero', 'zone', 'type', 'indication', 'active', 'etat', 'sessionId', 'confirmeLe'])
+          && p.numero == placeId
+          // « N1-A-12 » : niveau 1 ou 2, zone A à D, place 01 à 35.
+          && placeId.matches('^N[12]-[A-D]-(0[1-9]|[12][0-9]|3[0-5])$')
+          && p.zone == placeId[0:4]
+          && p.type in ['standard', 'pmr', 'electrique', 'famille']
+          && p.active is bool
+          && p.indication is string && p.indication.size() <= 60
+          && p.etat in ['libre', 'occupee', 'a_verifier']
+          && (p.sessionId == null || (p.sessionId is string && p.sessionId.size() <= 60))
+          && p.confirmeLe is timestamp;
+      }
+      function change(champs) {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(champs);
+      }
+      function maintenant() {
+        return request.resource.data.confirmeLe == request.time;
+      }
+      function deviensLibre() {
+        return request.resource.data.etat == 'libre' && request.resource.data.sessionId == null;
+      }
+      function deviensOccupee() {
+        return request.resource.data.etat == 'occupee'
+          && request.resource.data.sessionId == resource.data.sessionId;
+      }
+      // Le conducteur garé est reconnu grâce à son document privé.
+      function jeSuisGareIci() {
+        return exists(monChemin())
+          && get(monChemin()).data.placeId == placeId
+          && get(monChemin()).data.sessionId == resource.data.sessionId;
+      }
+
+      function seGarer() {
+        return change(['etat', 'sessionId', 'confirmeLe'])
+          && maintenant()
+          && resource.data.active
+          && resource.data.etat == 'libre'
+          && request.resource.data.etat == 'occupee'
+          && request.resource.data.sessionId is string
+          && existsAfter(monChemin())
+          && getAfter(monChemin()).data.placeId == placeId
+          && getAfter(monChemin()).data.sessionId == request.resource.data.sessionId;
+      }
+      function libererMaPlace() {
+        return change(['etat', 'sessionId', 'confirmeLe'])
+          && maintenant() && deviensLibre() && jeSuisGareIci();
+      }
+      function prolonger() {
+        return change(['etat', 'confirmeLe'])
+          && maintenant() && deviensOccupee() && jeSuisGareIci();
+      }
+      // Tout utilisateur connecté, mais seulement si la place est « à vérifier ».
+      // 270 minutes = 4 h + 30 min (voir src/services/parkingConfig.js).
+      function confirmer() {
+        return change(['etat', 'sessionId', 'confirmeLe'])
+          && maintenant()
+          && resource.data.active
+          && (resource.data.etat == 'a_verifier'
+            || (resource.data.etat == 'occupee'
+              && request.time > resource.data.confirmeLe + duration.value(270, 'm')))
+          && (deviensLibre() || deviensOccupee());
+      }
+      function corrigerAdmin() {
+        return estAdmin()
+          && (deviensLibre()
+            || (request.resource.data.etat != 'libre'
+              && request.resource.data.sessionId == resource.data.sessionId));
+      }
+    }
+  }
+}
