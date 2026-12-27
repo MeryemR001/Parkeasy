@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "ParkEasy",
+    "slug": "parkeasy",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "backgroundColor": "#0A1230",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "fr.ecole.parkeasy"
+    },
+    "android": {
+      "package": "fr.ecole.parkeasy",
+      "adaptiveIcon": {
+        "backgroundColor": "#0A1230",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      }
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-font",
+      "expo-notifications",
+      "expo-asset"
+    ]
+  }
+}
